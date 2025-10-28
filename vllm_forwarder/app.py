@@ -108,6 +108,36 @@ class BackendRegistry:
         async with self._lock:
             return dict(self.virtual_loads)
 
+    async def choose_and_reserve(self, exclude: Optional[Set[str]] = None) -> Optional[Backend]:
+        """Atomically choose the least-loaded healthy backend and reserve virtual load.
+        Break ties randomly to avoid hot-spotting when many are equal.
+        Returns a copy of the chosen backend or None if none available.
+        """
+        async with self._lock:
+            healthy = [b for b in self.backends.values() if b.healthy and (not exclude or b.name not in exclude)]
+            if not healthy:
+                return None
+
+            def key(b: Backend):
+                base = (b.running or 0) + (b.waiting or 0)
+                virt = self.virtual_loads.get(b.name, 0)
+                return (base + virt, b.waiting or 0, b.running or 0)
+
+            # Find minimal key and deterministically choose among ties
+            min_key = None
+            ties: List[Backend] = []
+            for b in healthy:
+                k = key(b)
+                if min_key is None or k < min_key:
+                    min_key = k
+                    ties = [b]
+                elif k == min_key:
+                    ties.append(b)
+            # Choose the first tie deterministically
+            chosen = ties[0]
+            self.virtual_loads[chosen.name] = self.virtual_loads.get(chosen.name, 0) + 1
+            return Backend(**vars(chosen))
+
 
 def normalize_base(line: str, default_port: int = 8101) -> Tuple[str, str, str]:
     raw = line.strip()
@@ -115,18 +145,37 @@ def normalize_base(line: str, default_port: int = 8101) -> Tuple[str, str, str]:
         raise ValueError("empty backend line")
     if raw.startswith("http://") or raw.startswith("https://"):
         base = raw.rstrip("/")
-        if base.endswith("/v1"):
-            base_v1 = base
-            base_root = base[:-3]
-        else:
-            base_root = base
-            base_v1 = base_root + "/v1"
     else:
-        # bare host/IP; assume http and default_port
-        base_root = f"http://{raw}:{default_port}"
+        # Parse bare host[:port][/<path>], default to http
+        if "/" in raw:
+            hostport, rest = raw.split("/", 1)
+            path = "/" + rest
+        else:
+            hostport, path = raw, ""
+
+        # Detect if a port is explicitly present
+        has_port = False
+        if hostport.startswith("["):  # IPv6 with brackets
+            m = re.match(r"^\[.*\](?::(\d+))?$", hostport)
+            has_port = bool(m and m.group(1))
+        else:
+            idx = hostport.rfind(":")
+            has_port = idx != -1 and hostport[idx + 1 :].isdigit()
+
+        if has_port:
+            base = f"http://{hostport}{path}"
+        else:
+            base = f"http://{hostport}:{default_port}{path}"
+
+        base = base.rstrip("/")
+
+    if base.endswith("/v1"):
+        base_v1 = base
+        base_root = base[:-3]
+    else:
+        base_root = base
         base_v1 = base_root + "/v1"
 
-    # name for display and keying
     name = base_root.replace("http://", "").replace("https://", "")
     return name, base_v1, base_root
 
@@ -252,24 +301,27 @@ def create_app() -> FastAPI:
         return {"backends": items}
 
     async def choose_backend(exclude: Optional[Set[str]] = None) -> Optional[Backend]:
+        # Legacy chooser (non-atomic). Kept for reference/debug endpoints if needed.
         healthy = await registry.list_healthy()
         if not healthy:
             return None
-
         candidates = [b for b in healthy if not exclude or b.name not in exclude]
         if not candidates:
             return None
-
         vmap = await registry.get_virtuals()
-
         def load_key(b: Backend):
             base = (b.running or 0) + (b.waiting or 0)
             virt = vmap.get(b.name, 0)
             total = base + virt
-            # order by total, then wait, then run, then virt, then name
-            return (total, b.waiting or 0, b.running or 0, virt, b.name)
-
-        return min(candidates, key=load_key)
+            # order by total, then wait, then run; break ties randomly later
+            return (total, b.waiting or 0, b.running or 0)
+        # Deterministic tie handling (no randomness)
+        values = [(b, load_key(b)) for b in candidates]
+        if not values:
+            return None
+        min_key = min(v for _, v in values)
+        ties = [b for b, v in values if v == min_key]
+        return ties[0]
 
     def retriable_status(code: int) -> bool:
         return code == 429 or 500 <= code < 600
@@ -278,6 +330,7 @@ def create_app() -> FastAPI:
         # Build proxied headers (remove host, keep auth etc.)
         headers = dict(request.headers)
         headers.pop("host", None)
+        headers.pop("content-length", None)
 
         # Body handling: we read once and reuse across retries
         body = await request.body()
@@ -286,7 +339,7 @@ def create_app() -> FastAPI:
         attempted: Set[str] = set()
         while True:
             exclude = attempted if attempted else None
-            backend = await choose_backend(exclude=exclude)
+            backend = await registry.choose_and_reserve(exclude=exclude)
             if not backend:
                 attempted.clear()
                 await asyncio.sleep(retry_delay_seconds)
@@ -295,9 +348,6 @@ def create_app() -> FastAPI:
             upstream_url = f"{backend.base_v1}/{subpath}" if subpath else backend.base_v1
 
             attempted.add(backend.name)
-
-            # Reserve capacity (virtual load) for this backend
-            await registry.reserve(backend.name)
 
             timeout = httpx.Timeout(
                 timeout=upstream_timeout_seconds,

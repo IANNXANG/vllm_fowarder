@@ -10,11 +10,15 @@ Setup
 
 1) Ensure `ip.txt` in repo root contains a list of backends, one per line. Examples:
 
-   - bare IPs (default port 8101 assumed)
+   - With explicit ports
+     10.0.0.11:9001
+     10.0.0.12:9002
+
+   - Bare hosts (default port assumed via `BACKEND_DEFAULT_PORT`, default 8101)
      10.0.0.11
      10.0.0.12
 
-   - or full URLs
+   - Full URLs are also accepted
      http://10.0.0.11:8101/v1
      http://10.0.0.12:8101/v1
 
@@ -27,7 +31,8 @@ Setup
 Environment variables:
 - IP_LIST_FILE (default: ip.txt)
 - CHECK_INTERVAL_SECONDS (default: 10)
-- BACKEND_DEFAULT_PORT (default: 8101)
+- BACKEND_DEFAULT_PORT (default: 8101; used only if an entry in `ip.txt` has no explicit port)
+- FORCED_MODEL_NAME (optional; if set, overrides the `model` field in JSON POST requests like chat/completions, completions, embeddings)
 
 Status endpoint:
 - GET /_backends shows current backend health, running/waiting counts.
@@ -63,4 +68,4 @@ with client.chat.completions.stream(
 Notes
 - The forwarder assumes all backends expose OpenAI-compatible endpoints under `/v1` and Prometheus metrics under `/metrics` (at the root i.e., remove `/v1` then append `/metrics`).
 - If no backend is healthy, the forwarder responds with 503.
-- All model names are expected to be `default` as per your setup.
+- If `FORCED_MODEL_NAME` is set (e.g., `FORCED_MODEL_NAME=grader`), the forwarder rewrites the `model` field in JSON POST bodies to that value; otherwise it proxies the body unchanged.
